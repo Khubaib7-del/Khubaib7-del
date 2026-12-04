@@ -22,13 +22,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build cards and dashboard data
         env:
-          GITHUB_TOKEN: ${{ secrets.METRICS_TOKEN || secrets.GITHUB_TOKEN }}
+          # METRICS_TOKEN lifts rate limits. If it is missing or rejected, the script
+          # falls back to the workflow token, then to unauthenticated requests.
+          GITHUB_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/build_profile.py
       - name: Commit if changed
         run: |
@@ -39,11 +42,8 @@ jobs:
             git commit -m "Refresh profile cards [skip ci]"
             git push
           fi
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-          token: ${{ secrets.METRICS_TOKEN || secrets.GITHUB_TOKEN }}
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs
 
@@ -55,4 +55,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

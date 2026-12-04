@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Build every generated asset for the profile README and the dashboard page.
 
-Writes static SVGs to assets/cards/ (light, no third-party services, one-shot
-entrance animations that settle within ~2s so scrolling stays smooth) and
-docs/data.json, which docs/index.html turns into the interactive dashboard
-(hover a week to see the repos and pull requests behind it).
+Writes static SVG cards to assets/cards/ and docs/data.json, which
+docs/index.html turns into the interactive dashboard (hover a week or a day to
+see the repos and pull requests behind it).
 
-Data comes from the public GitHub REST API (a token, when present, only lifts
-rate limits) and the contribution calendar (GraphQL with a token, otherwise the
-public contributions page).
+The cards follow a calm dashboard style: neutral dark surfaces, 1px borders,
+rounded corners, small muted labels over large numbers and one blue accent.
+They are fully static (no animation, no external images, system fonts only).
+
+Data comes from the public GitHub REST API and the public contribution
+calendar. A token only lifts rate limits: if it is rejected (401/403) the
+script logs a warning, falls back to the next token or to unauthenticated
+requests, and if a source still fails it reuses the last good values from
+docs/data.json, so the job always produces cards.
 """
 from __future__ import annotations
 
@@ -19,52 +24,66 @@ import json
 import math
 import os
 import re
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
 USER = os.environ.get("PROFILE_USER", "Khubaib7-del")
-TOKEN = os.environ.get("GITHUB_TOKEN", "")
 ROOT = Path(__file__).resolve().parent.parent
 CARDS = ROOT / "assets" / "cards"
 ICONS = ROOT / "assets" / "icons"
 DOCS = ROOT / "docs"
 
-# Palette: cool graphite with bright, high-contrast accents.
-BG, PANEL, LINE = "#0d0f17", "#141724", "#2a2f47"
-INK, MUTED, FAINT = "#f5f6fb", "#a9aecb", "#6b7194"
-SKY, VIOLET, MINT, PINK = "#38bdf8", "#a78bfa", "#34d399", "#f472b6"
-FONT = "'Inter','Segoe UI',Helvetica,Arial,sans-serif"
-MONO = "'JetBrains Mono','SFMono-Regular',Consolas,'Liberation Mono',monospace"
+# Tokens are tried in order; an empty string means unauthenticated.
+_TOKENS = [t for t in (os.environ.get("GITHUB_TOKEN", ""), os.environ.get("FALLBACK_TOKEN", "")) if t] + [""]
+_tok = 0
+
+# ── design tokens (BoardUI dark: neutral surfaces, blue-400 accent) ──
+CARD, TILE, LINE, TRACK = "#171717", "#1f1f1f", "#262626", "#262626"
+INK, MUTED, FAINT = "#fafafa", "#a3a3a3", "#8a8a8a"
+ACCENT = "#3392ff"
+POS, POS_BG, NEG, NEG_BG = "#a3e635", "#1e2a10", "#fb7185", "#2e1519"
+FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif"
+W = 840  # README card width
 
 SKIP_LANGS = {"Jupyter Notebook", "Makefile", "CMake", "Batchfile", "PowerShell", "Dockerfile",
-              "Shell", "Procfile", "HTML", "CSS", "SCSS", "TeX", "Roff", "Smarty", "Nix"}
-LANG_COLORS = {"Rust": SKY, "TypeScript": VIOLET, "JavaScript": "#facc15", "Python": MINT,
-               "Kotlin": PINK, "Assembly": "#e2e8f0", "C++": "#fb7185", "C": "#94a3b8",
-               "PLpgSQL": "#5eead4", "Other": "#475069"}
+              "Shell", "Procfile", "HTML", "CSS", "SCSS", "TeX", "Roff", "Smarty", "Nix", "Inno Setup"}
+# Cool, restrained chart palette: lead language takes the accent.
+PALETTE = [ACCENT, "#38bdf8", "#818cf8", "#2dd4bf", "#c084fc", "#a3a3a3", "#737373", "#525252"]
 
-STYLE = ("<style>"
-         "@keyframes up{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}"
-         "@keyframes fade{from{opacity:0}to{opacity:1}}"
-         "@keyframes draw{to{stroke-dashoffset:0}}"
-         "@keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}"
-         ".a{animation:up .7s cubic-bezier(.2,.8,.2,1) both}"
-         ".f{animation:fade .9s ease both}"
-         ".d{stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1.8s cubic-bezier(.4,0,.2,1) .2s forwards}"
-         "@media (prefers-reduced-motion:reduce){*{animation:none!important;stroke-dashoffset:0!important}}"
-         "</style>")
+
+def warn(msg: str) -> None:
+    print(f"::warning::{msg}" if os.environ.get("GITHUB_ACTIONS") else f"warning: {msg}", file=sys.stderr)
 
 
 # ───────────────────────── data ─────────────────────────
-def _get(url: str, data: bytes | None = None):
-    req = urllib.request.Request(url, data=data, headers={
-        "User-Agent": "profile-builder", "Accept": "application/vnd.github+json"})
-    if TOKEN:
-        req.add_header("Authorization", f"Bearer {TOKEN}")
-    with urllib.request.urlopen(req, timeout=40) as r:
-        body = r.read()
-    return json.loads(body) if body[:1] in (b"{", b"[") else body.decode()
+def _get(url: str, data: bytes | None = None, need_token: bool = False):
+    """GET/POST with the current token; on 401/403 (not a rate limit) drop to the next token."""
+    global _tok
+    while True:
+        token = _TOKENS[_tok]
+        if need_token and not token:
+            raise RuntimeError("no valid token for this request")
+        req = urllib.request.Request(url, data=data, headers={
+            "User-Agent": "profile-builder", "Accept": "application/vnd.github+json"})
+        if token and "api.github.com" in url:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                body = r.read()
+            return json.loads(body) if body[:1] in (b"{", b"[") else body.decode()
+        except urllib.error.HTTPError as e:
+            limited = e.headers.get("x-ratelimit-remaining") == "0" or e.code == 429
+            if token and "api.github.com" in url and (e.code == 401 or (e.code == 403 and not limited)):
+                nxt = "the fallback token" if _TOKENS[_tok + 1] else "unauthenticated requests"
+                warn(f"GitHub rejected the token (HTTP {e.code}); retrying with {nxt}. "
+                     "Renew the METRICS_TOKEN secret to restore full data.")
+                _tok += 1
+                continue
+            raise
 
 
 def _search(q: str, pages: int = 1) -> tuple[int, list]:
@@ -79,26 +98,46 @@ def _search(q: str, pages: int = 1) -> tuple[int, list]:
 
 
 def calendar() -> list[tuple[str, int]]:
-    if TOKEN:
+    if _TOKENS[_tok]:
         q = {"query": "query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{"
                       "weeks{contributionDays{date contributionCount}}}}}}", "variables": {"u": USER}}
         try:
-            d = _get("https://api.github.com/graphql", json.dumps(q).encode())
+            d = _get("https://api.github.com/graphql", json.dumps(q).encode(), need_token=True)
             weeks = d["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
             return [(x["date"], x["contributionCount"]) for w in weeks for x in w["contributionDays"]]
-        except Exception as e:
-            print("graphql calendar failed, scraping:", e)
+        except Exception as e:  # noqa: BLE001
+            warn(f"GraphQL calendar failed ({e}); reading the public contributions page instead")
     page = _get(f"https://github.com/users/{USER}/contributions")
     ids = {cid: date for date, cid in re.findall(r'data-date="([\d-]+)" id="([^"]+)"', page)}
     days = []
-    for cid, text in re.findall(r'for="([^"]+)"[^>]*>([^<]*)</tool-tip>', page):
+    for cid, txt in re.findall(r'for="([^"]+)"[^>]*>([^<]*)</tool-tip>', page):
         if cid in ids:
-            m = re.match(r"(\d[\d,]*) contribution", text)
+            m = re.match(r"(\d[\d,]*) contribution", txt)
             days.append((ids[cid], int(m.group(1).replace(",", "")) if m else 0))
+    if not days:
+        raise RuntimeError("contribution calendar came back empty")
     return sorted(days)
 
 
-def gather() -> dict:
+def previous() -> dict | None:
+    """Last good data, rebuilt from docs/data.json, so a failed source never blanks a card."""
+    f = DOCS / "data.json"
+    if not f.exists():
+        return None
+    try:
+        p = json.loads(f.read_text())
+    except ValueError:
+        return None
+    commits = [{"repo": r, "date": w["start"]} for w in p.get("weeks", []) for r, n in w.get("commits", {}).items()
+               for _ in range(n)]
+    prs = [pr for w in p.get("weeks", []) for pr in w.get("prs", [])]
+    return {"user": p.get("user", USER), "generated": p.get("generated", ""), "days": p.get("days", []),
+            "repos": p.get("repos", []), "languages": p.get("languages", {}), "commits": commits, "prs": prs,
+            "pr_total": p.get("pr_total", len(prs)), "issues": p.get("issues", 0), "reviewed": p.get("reviewed", 0)}
+
+
+def gather(prev: dict | None) -> dict:
+    prev = prev or {}
     days = calendar()
     since = days[0][0]
     repos = [r for r in _get(f"https://api.github.com/users/{USER}/repos?per_page=100&type=owner")
@@ -107,26 +146,40 @@ def gather() -> dict:
     commits: list[dict] = []
     for r in repos:
         if r["name"].lower() != USER.lower():
-            for k, v in _get(r["languages_url"]).items():
-                if k not in SKIP_LANGS:
-                    lang_bytes[k] += v
+            try:
+                for k, v in _get(r["languages_url"]).items():
+                    if k not in SKIP_LANGS:
+                        lang_bytes[k] += v
+            except Exception as e:  # noqa: BLE001
+                warn(f"languages for {r['name']} failed: {e}")
         for p in range(1, 11):
             try:
                 batch = _get(f"https://api.github.com/repos/{USER}/{r['name']}/commits"
                              f"?author={USER}&since={since}T00:00:00Z&per_page=100&page={p}")
-            except Exception:
+            except Exception:  # noqa: BLE001  (empty repos answer 409)
                 break
             if not isinstance(batch, list) or not batch:
                 break
             commits += [{"repo": r["name"], "date": c["commit"]["author"]["date"][:10]} for c in batch]
             if len(batch) < 100:
                 break
-    pr_total, prs = _search(f"author:{USER} type:pr created:>={since}", pages=3)
-    issues, _ = _search(f"author:{USER} type:issue")
-    reviewed, _ = _search(f"reviewed-by:{USER} type:pr -author:{USER}")
-    pr_list = [{"title": i["title"], "repo": i["repository_url"].rsplit("/", 1)[-1], "url": i["html_url"],
-                "date": i["created_at"][:10], "merged": bool((i.get("pull_request") or {}).get("merged_at"))}
-               for i in prs]
+    if not lang_bytes and prev.get("languages"):
+        warn("no language data this run; keeping the previous breakdown")
+        lang_bytes = Counter(prev["languages"])
+    try:
+        pr_total, prs = _search(f"author:{USER} type:pr created:>={since}", pages=3)
+        pr_list = [{"title": i["title"], "repo": i["repository_url"].rsplit("/", 1)[-1], "url": i["html_url"],
+                    "date": i["created_at"][:10],
+                    "merged": bool((i.get("pull_request") or {}).get("merged_at"))} for i in prs]
+    except Exception as e:  # noqa: BLE001
+        warn(f"pull request search failed ({e}); keeping previous PR data")
+        pr_total, pr_list = prev.get("pr_total", 0), prev.get("prs", [])
+    try:
+        issues, _ = _search(f"author:{USER} type:issue")
+        reviewed, _ = _search(f"reviewed-by:{USER} type:pr -author:{USER}")
+    except Exception as e:  # noqa: BLE001
+        warn(f"issue search failed ({e}); keeping previous counts")
+        issues, reviewed = prev.get("issues", 0), prev.get("reviewed", 0)
     return {"user": USER, "generated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="minutes"),
             "days": days, "repos": [{"name": r["name"], "stars": r["stargazers_count"], "lang": r["language"],
                                     "url": r["html_url"]} for r in repos],
@@ -146,12 +199,16 @@ def derive(d: dict) -> dict:
         if not c:
             break
         cur += 1
-    weeks = []
-    index = {day: i // 7 for i, (day, _) in enumerate(days)}
-    for i in range(0, len(days), 7):
-        chunk = days[i:i + 7]
-        weeks.append({"start": chunk[0][0].isoformat(), "total": sum(c for _, c in chunk),
-                      "commits": Counter(), "prs": []})
+    weeks, index = [], {}
+    if days:
+        first = days[0][0] - dt.timedelta(days=(days[0][0].weekday() + 1) % 7)  # Sunday on or before
+        for day, c in days:
+            w = (day - first).days // 7
+            while len(weeks) <= w:
+                weeks.append({"start": (first + dt.timedelta(weeks=len(weeks))).isoformat(), "total": 0,
+                              "commits": Counter(), "prs": []})
+            weeks[w]["total"] += c
+            index[day] = w
     for c in d["commits"]:
         w = index.get(dt.date.fromisoformat(c["date"]))
         if w is not None:
@@ -166,12 +223,15 @@ def derive(d: dict) -> dict:
     weekday = [0] * 7
     for day, c in days:
         weekday[(day.weekday() + 1) % 7] += c  # Sun..Sat
+    counts = [c for _, c in days]
+    last30, prev30 = sum(counts[-30:]), sum(counts[-60:-30])
+    change = (last30 - prev30) / prev30 if prev30 else None
     merged = sum(1 for p in d["prs"] if p["merged"])
-    return {"total": sum(c for _, c in days), "active": sum(1 for _, c in days if c), "span": len(days),
+    return {"total": sum(counts), "active": sum(1 for c in counts if c), "span": len(days),
             "current": cur, "longest": longest, "best_day": [best[0].isoformat(), best[1]],
             "weeks": weeks, "weekday": weekday, "commit_total": len(d["commits"]),
             "repos_committed": len({c["repo"] for c in d["commits"]}), "merged": merged,
-            "pr_count": len(d["prs"])}
+            "pr_count": len(d["prs"]), "last30": last30, "prev30": prev30, "change30": change}
 
 
 # ───────────────────────── svg helpers ─────────────────────────
@@ -179,32 +239,44 @@ def esc(s) -> str:
     return html.escape(str(s))
 
 
-def frame(w: int, h: int, body: str, title: str, panel: bool = True) -> str:
-    bg = (f'<rect x=".5" y=".5" width="{w-1}" height="{h-1}" rx="16" fill="{BG}" stroke="{LINE}"/>'
-          if panel else "")
+def frame(w: int, h: int, body: str, title: str) -> str:
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
-            f'role="img" aria-label="{esc(title)}"><title>{esc(title)}</title>{STYLE}{bg}{body}</svg>\n')
+            f'role="img" aria-label="{esc(title)}"><title>{esc(title)}</title>'
+            f'<rect x=".5" y=".5" width="{w - 1}" height="{h - 1}" rx="18" fill="{CARD}" stroke="{LINE}"/>'
+            f'{body}</svg>\n')
 
 
-def text(x, y, s, size=13, fill=INK, weight=500, anchor="start", font=FONT, ls=0, extra=""):
-    return (f'<text x="{x:.1f}" y="{y:.1f}" fill="{fill}" font-family="{font}" font-size="{size}" '
-            f'font-weight="{weight}" letter-spacing="{ls}" text-anchor="{anchor}" {extra}>{esc(s)}</text>')
+def text(x, y, s, size=13, fill=INK, weight=400, anchor="start", ls=0):
+    extra = f' letter-spacing="{ls}"' if ls else ""
+    return (f'<text x="{x:.1f}" y="{y:.1f}" fill="{fill}" font-family="{FONT}" font-size="{size}" '
+            f'font-weight="{weight}" text-anchor="{anchor}"{extra}>{esc(s)}</text>')
 
 
-def eyebrow(x, y, s, fill=MUTED):
-    return text(x, y, s.upper(), 11, fill, 700, font=MONO, ls=1.6)
+def tw(s: str, size: float, weight: int = 400) -> float:
+    """Rough text width for layout (errs wide, so system-font differences never collide)."""
+    narrow = sum(1 for ch in s if ch in "il.,:;'|1 ")
+    return (len(s) - narrow * .55) * size * (.6 if weight >= 600 else .56)
 
 
-def delay(sec: float) -> str:
-    return f'style="animation-delay:{sec:.2f}s"'
+def rrect(x, y, w, h, r, fill, stroke=None):
+    s = f' stroke="{stroke}"' if stroke else ""
+    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{r}" fill="{fill}"{s}/>'
+
+
+def mix(a: str, b: str, t: float) -> str:
+    """t of colour a over colour b."""
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x * t + y * (1 - t)):02x}" for x, y in zip(ca, cb))
 
 
 def icon_uri(name: str) -> str:
-    return "data:image/svg+xml;base64," + base64.b64encode((ICONS / f"{name}.svg").read_bytes()).decode()
+    raw = (ICONS / f"{name}.svg").read_text().replace("#242938", "#262626")
+    return "data:image/svg+xml;base64," + base64.b64encode(raw.encode()).decode()
 
 
-def short(n: int) -> str:
-    return f"{n/1000:.1f}k" if n >= 10000 else f"{n:,}"
+def num(n: int) -> str:
+    return f"{n:,}"
 
 
 def human_bytes(n: float) -> str:
@@ -215,31 +287,40 @@ def human_bytes(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+def fmt_day(iso: str) -> str:
+    d = dt.date.fromisoformat(iso[:10])
+    return f"{d.strftime('%b')} {d.day}"
+
+
+def arc(cx, cy, r, a0, a1) -> str:
+    """SVG arc path from angle a0 to a1 (degrees, 0 = 3 o'clock, clockwise)."""
+    x0, y0 = cx + r * math.cos(math.radians(a0)), cy + r * math.sin(math.radians(a0))
+    x1, y1 = cx + r * math.cos(math.radians(a1)), cy + r * math.sin(math.radians(a1))
+    large = 1 if (a1 - a0) % 360 > 180 else 0
+    return f"M{x0:.2f},{y0:.2f} A{r},{r} 0 {large} 1 {x1:.2f},{y1:.2f}"
+
+
 # ───────────────────────── cards ─────────────────────────
 def header() -> str:
-    w, h = 840, 150
-    dots = "".join(f'<circle cx="{x}" cy="{y}" r="1" fill="{FAINT}" opacity=".35"/>'
-                   for x in range(560, 830, 18) for y in range(18, 140, 18))
-    tag = "Software developer · learning AI engineering"
-    body = (dots
-            + f'<g class="a">{text(44, 78, "Khubaib Nazeer", 52, INK, 800, ls=-1.5)}</g>'
-            + f'<clipPath id="t"><rect x="44" y="94" width="560" height="30" '
-              f'style="transform-origin:44px 0;animation:grow 1.4s steps({len(tag)}) .5s both"/></clipPath>'
-            + f'<g clip-path="url(#t)">{text(46, 116, tag, 20, MUTED, 500, font=MONO)}</g>'
-            + f'<rect x="{46 + len(tag) * 12.05:.0f}" y="99" width="10" height="21" fill="{SKY}" class="f" {delay(1.9)}/>')
-    return frame(w, h, body, "Khubaib Nazeer — software developer, learning AI engineering")
+    h = 128
+    body = (f'<circle cx="64" cy="64" r="32" fill="{TILE}" stroke="{LINE}"/>'
+            + text(64, 71, "KN", 19, INK, 600, "middle")
+            + text(116, 60, "Khubaib Nazeer", 32, INK, 600, ls=-.5)
+            + text(117, 89, "Software developer · learning AI engineering", 16, MUTED)
+            + text(W - 32, 70, "khubaibnazeer.me", 13.5, FAINT, 400, "end"))
+    return frame(W, h, body, "Khubaib Nazeer — Software developer · learning AI engineering")
 
 
 SOCIAL = {
-    "portfolio": '<circle cx="26" cy="26" r="9" fill="none" stroke="#f5f6fb" stroke-width="1.8"/><path d="M17 26h18M26 17c3 3 3 15 0 18M26 17c-3 3-3 15 0 18" fill="none" stroke="#f5f6fb" stroke-width="1.8"/>',
-    "linkedin": '<path fill="#f5f6fb" d="M18.5 22h3.4v11h-3.4zM20.2 16.6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM24.2 22h3.3v1.5h.05c.46-.87 1.58-1.8 3.26-1.8 3.49 0 4.13 2.3 4.13 5.28V33h-3.4v-5.4c0-1.29-.03-2.95-1.8-2.95-1.8 0-2.07 1.4-2.07 2.86V33h-3.4z"/>',
-    "email": '<rect x="16" y="19" width="20" height="14" rx="2.5" fill="none" stroke="#f5f6fb" stroke-width="1.8"/><path d="M17 20.5l9 6.5 9-6.5" fill="none" stroke="#f5f6fb" stroke-width="1.8" stroke-linejoin="round"/>',
-    "x": '<path fill="#f5f6fb" d="M29.6 17h3.1l-6.8 7.8 8 10.2h-6.3l-4.9-6.4-5.6 6.4H14l7.3-8.3L13.7 17h6.4l4.4 5.9zm-1.1 16.2h1.7L19.2 18.7h-1.8z"/>',
+    "portfolio": '<circle cx="26" cy="26" r="9" fill="none" stroke="{c}" stroke-width="1.7"/><path d="M17 26h18M26 17c3 3 3 15 0 18M26 17c-3 3-3 15 0 18" fill="none" stroke="{c}" stroke-width="1.7"/>',
+    "linkedin": '<path fill="{c}" d="M18.5 22h3.4v11h-3.4zM20.2 16.6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM24.2 22h3.3v1.5h.05c.46-.87 1.58-1.8 3.26-1.8 3.49 0 4.13 2.3 4.13 5.28V33h-3.4v-5.4c0-1.29-.03-2.95-1.8-2.95-1.8 0-2.07 1.4-2.07 2.86V33h-3.4z"/>',
+    "email": '<rect x="16" y="19" width="20" height="14" rx="2.5" fill="none" stroke="{c}" stroke-width="1.7"/><path d="M17 20.5l9 6.5 9-6.5" fill="none" stroke="{c}" stroke-width="1.7" stroke-linejoin="round"/>',
+    "x": '<path fill="{c}" d="M29.6 17h3.1l-6.8 7.8 8 10.2h-6.3l-4.9-6.4-5.6 6.4H14l7.3-8.3L13.7 17h6.4l4.4 5.9zm-1.1 16.2h1.7L19.2 18.7h-1.8z"/>',
 }
 
 
 def social(name: str) -> str:
-    body = (f'<circle cx="26" cy="26" r="25" fill="{PANEL}" stroke="{LINE}" stroke-width="1.2"/>' + SOCIAL[name])
+    body = f'<circle cx="26" cy="26" r="25.5" fill="{CARD}" stroke="{LINE}"/>' + SOCIAL[name].replace("{c}", INK)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 52 52" role="img" '
             f'aria-label="{name}"><title>{name}</title>{body}</svg>\n')
 
@@ -247,52 +328,50 @@ def social(name: str) -> str:
 TOOLKIT = [
     ("Languages", ["c", "cpp", "py", "js", "ts", "rust", "assembly"]),
     ("Frontend", ["html", "css", "tailwind", "bootstrap", "react"]),
-    ("Backend & data", ["nodejs", "express", "postgres", "mongodb", "mongoose", "mongodb-atlas"]),
+    ("Backend and data", ["nodejs", "express", "postgres", "mongodb", "mongoose", "mongodb-atlas"]),
     ("Tools", ["git", "github", "vscode", "pycharm", "postman"]),
-    ("AI agents", ["claude-code", "codex", "hark-pro"]),
+    ("AI tools", ["claude-code", "codex", "hark-pro"]),
 ]
 
 
 def toolkit() -> str:
-    w, size, gap, row_h = 840, 46, 12, 70
-    h = 40 + row_h * len(TOOLKIT) + 10
-    body, k = "", 0
+    size, gap, row_h, top = 36, 12, 60, 12
+    h = top * 2 + row_h * len(TOOLKIT)
+    body = ""
     for r, (label, icons) in enumerate(TOOLKIT):
-        y = 34 + r * row_h
-        hl = label == "AI agents"
+        y = top + r * row_h
         if r:
-            body += f'<line x1="32" y1="{y - 12}" x2="{w - 32}" y2="{y - 12}" stroke="{LINE}" stroke-dasharray="2 6"/>'
-        body += f'<g class="f" {delay(r * .12)}>{eyebrow(36, y + 28, label, SKY if hl else MUTED)}</g>'
+            body += f'<line x1="28" y1="{y}" x2="{W - 28}" y2="{y}" stroke="{LINE}"/>'
+        body += text(28, y + row_h / 2 + 5, label, 13.5, MUTED)
         for i, name in enumerate(icons):
-            x = 230 + i * (size + gap)
-            body += (f'<g class="a" {delay(.15 + k * .045)}><image x="{x}" y="{y}" width="{size}" height="{size}" '
-                     f'href="{icon_uri(name)}"/></g>')
-            k += 1
-        if hl:
-            body += f'<g class="f" {delay(1.2)}>{text(230 + len(icons) * (size + gap) + 10, y + 28, "Claude Code · Codex · Hark Pro", 13, MUTED, 500)}</g>'
-    return frame(w, h, body, "Toolkit")
+            body += (f'<image x="{200 + i * (size + gap)}" y="{y + (row_h - size) / 2}" width="{size}" '
+                     f'height="{size}" href="{icon_uri(name)}"/>')
+        if label == "AI tools":
+            body += text(200 + len(icons) * (size + gap) + 8, y + row_h / 2 + 5,
+                         "Claude Code, Codex, Hark Pro", 13.5, INK)
+    return frame(W, h, body, "Toolkit")
 
 
 PROJECTS = [
-    ("GitAtlas", "Any GitHub repo as a walkable 3D world: city mode, dependency graphs, commit constellations.",
-     ["React", "Three.js", "TypeScript"], SKY, "gitatlas"),
-    ("Thruline", "Shared memory, decision log and review queue for AI coding agents, in one Rust binary.",
-     ["Rust", "TypeScript", "MCP"], VIOLET, "thruline"),
-    ("Selvard", "Privacy-first Android security shield. Link, permission and DNS checks run on the device.",
-     ["Kotlin", "Android", "Local-first"], MINT, "selvard"),
-    ("CogniVision", "Live classroom attention and cheating-behaviour detection. 90.1% validation accuracy.",
-     ["PyTorch", "YOLOv8", "FastAPI"], PINK, "cognivision"),
-    ("Bite Balance", "Full-stack meal planner with nutrition tracking, JWT auth and a PostgreSQL API.",
-     ["React", "Node", "PostgreSQL"], "#facc15", "bite-balance"),
-    ("POP Rush", "Balloon-popping arcade game written entirely in x86 Assembly, with three game modes.",
-     ["x86 Assembly", "DOS", "Game"], "#e2e8f0", "pop-rush"),
+    ("GitAtlas", "Turns any GitHub repo into a 3D world: a city view, dependency graphs and commit history.",
+     ["React", "Three.js", "TypeScript"], "gitatlas"),
+    ("Thruline", "Shared memory, a decision log and a review queue for AI coding agents. One Rust binary.",
+     ["Rust", "TypeScript", "MCP"], "thruline"),
+    ("Selvard", "Android security app. Link, permission and DNS checks all run on the device.",
+     ["Kotlin", "Android"], "selvard"),
+    ("CogniVision", "Detects attention and cheating behaviour in classroom video, at 90.1% validation accuracy.",
+     ["PyTorch", "YOLOv8", "FastAPI"], "cognivision"),
+    ("Bite Balance", "Meal planner with nutrition tracking, JWT auth and a PostgreSQL API.",
+     ["React", "Node.js", "PostgreSQL"], "bite-balance"),
+    ("POP Rush", "Balloon-popping arcade game written in x86 Assembly, with three game modes.",
+     ["x86 Assembly", "DOS"], "pop-rush"),
 ]
 
 
 def wrap(s: str, n: int) -> list[str]:
     out, line = [], ""
     for word in s.split():
-        if len(line) + len(word) + 1 > n:
+        if line and len(line) + len(word) + 1 > n:
             out.append(line)
             line = word
         else:
@@ -301,235 +380,225 @@ def wrap(s: str, n: int) -> list[str]:
 
 
 def project(i: int) -> str:
-    name, desc, stack, color, _ = PROJECTS[i]
+    name, desc, stack, _ = PROJECTS[i]
     w, h = 410, 176
-    body = (f'<rect x="14" y="22" width="3" height="{h - 44}" rx="1.5" fill="{color}"/>'
-            + f'<g class="a" {delay(i * .08)}>'
-            + text(26, 42, name, 22, INK, 750, ls=-.4)
-            + text(w - 26, 40, "↗", 18, color, 600, "end")
-            + "".join(text(26, 72 + j * 20, ln, 13.5, MUTED, 450) for j, ln in enumerate(wrap(desc, 50)[:3])))
-    x = 26
+    arrow = (f'<path d="M{w - 40},{46} L{w - 30},{36} M{w - 38},{36} H{w - 30} V{44}" fill="none" '
+             f'stroke="{FAINT}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>')
+    body = text(24, 44, name, 18, INK, 600) + arrow
+    body += "".join(text(24, 74 + j * 20, ln, 13.5, MUTED) for j, ln in enumerate(wrap(desc, 48)[:3]))
+    x = 24
     for s in stack:
-        cw = 16 + len(s) * 7.2
-        body += (f'<rect x="{x}" y="{h - 44}" width="{cw:.0f}" height="24" rx="12" fill="{PANEL}" stroke="{LINE}"/>'
-                 + text(x + cw / 2, h - 28, s, 11.5, INK, 600, "middle", MONO))
+        cw = tw(s, 12) + 20
+        body += rrect(x, h - 44, cw, 24, 8, TILE, LINE) + text(x + cw / 2, h - 28, s, 12, MUTED, 400, "middle")
         x += cw + 8
-    body += "</g>"
     return frame(w, h, body, name)
 
 
-def ring(cx, cy, r, frac, color, label, value, sub, k):
-    c = 2 * math.pi * r
-    frac = max(0.0, min(1.0, frac))
-    return (f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{LINE}" stroke-width="9"/>'
-            f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{color}" stroke-width="9" stroke-linecap="round" '
-            f'pathLength="1" stroke-dasharray="{frac:.4f} 1" stroke-dashoffset="{frac:.4f}" '
-            f'transform="rotate(-90 {cx} {cy})" style="animation:draw 1.4s cubic-bezier(.4,0,.2,1) {0.2 + k * .15:.2f}s forwards"/>'
-            + text(cx, cy + 7, value, 22, INK, 800, "middle")
-            + text(cx, cy + r + 30, label, 11, MUTED, 700, "middle", MONO, 1.2)
-            + text(cx, cy + r + 47, sub, 11.5, FAINT, 500, "middle"))
+def now() -> str:
+    h = 160
+    tiles = [("Building", "Oxyn UI", ["Rust UI components for AI agents,", "co-built with Ismail Qureshi."]),
+             ("Learning", "AI engineering", ["RAG, agents and evals."])]
+    body = ""
+    tw_ = (W - 28 * 2 - 12) / 2
+    for i, (label, title, sub) in enumerate(tiles):
+        x = 28 + i * (tw_ + 12)
+        body += rrect(x, 24, tw_, h - 48, 14, TILE)
+        body += text(x + 20, 52, label, 12.5, MUTED) + text(x + 20, 78, title, 18, INK, 600)
+        body += "".join(text(x + 20, 104 + j * 19, ln, 13, MUTED) for j, ln in enumerate(sub))
+    return frame(W, h, body, "Now: building Oxyn UI, learning AI engineering")
 
 
 def overview(d: dict, x: dict) -> str:
-    w, h = 840, 250
-    body = eyebrow(32, 38, "Last 12 months")
+    h = 312
+    gen = d.get("generated", "")[:10] or dt.date.today().isoformat()
+    g = dt.date.fromisoformat(gen)
+    body = text(28, 42, "Contributions in the last year", 14, MUTED)
+    body += text(W - 28, 42, f"Updated {g.day} {g.strftime('%b %Y')}", 12, FAINT, 400, "end")
+    big = num(x["total"])
+    body += text(28, 96, big, 46, INK, 600, ls=-1)
+    if x["change30"] is not None:
+        ch = x["change30"]
+        label = f"{'+' if ch >= 0 else '−'}{abs(ch) * 100:.1f}%"
+        pw = tw(label, 13, 600) + 18
+        body += rrect(28, 112, pw, 24, 8, POS_BG if ch >= 0 else NEG_BG)
+        body += text(28 + pw / 2, 129, label, 13, POS if ch >= 0 else NEG, 600, "middle")
+        body += text(28 + pw + 10, 129, "last 30 days vs the 30 before", 12.5, FAINT)
+
+    # most active weekdays: rounded bars on tracks
+    wd, peak = x["weekday"], max(x["weekday"] + [1])
+    bx, by, bh, bw, pitch = 430, 52, 76, 16, 26
+    body += text(bx, 42, "By weekday", 12.5, FAINT)
+    for i, v in enumerate(wd):
+        cx = bx + i * pitch
+        body += rrect(cx, by, bw, bh, 8, TRACK)
+        vh = max(bw, bh * v / peak)
+        body += rrect(cx, by + bh - vh, bw, vh, 8, ACCENT if v == peak else "#525252")
+        body += text(cx + bw / 2, by + bh + 18, "SMTWTFS"[i], 11.5, FAINT, 400, "middle")
+
+    # pull request merge rate: half gauge
     merge = x["merged"] / x["pr_count"] if x["pr_count"] else 0
-    body += ring(92, 118, 44, x["active"] / max(1, x["span"]), SKY, "ACTIVE DAYS", f"{x['active']}", f"of {x['span']}", 0)
-    body += ring(222, 118, 44, x["current"] / max(1, x["longest"]), VIOLET, "STREAK", f"{x['current']}d", f"best {x['longest']}d", 1)
-    body += ring(352, 118, 44, merge, MINT, "PRS MERGED", f"{round(merge * 100)}%", f"{x['merged']} of {x['pr_count']}", 2)
-    tiles = [("Contributions", short(x["total"]), SKY), ("Commits", short(x["commit_total"]), INK),
-             ("Pull requests", short(d["pr_total"]), INK), ("Repos committed to", str(x["repos_committed"]), INK),
-             ("Issues opened", str(d["issues"]), INK), ("Best day", f"{x['best_day'][1]}", INK)]
-    for i, (k, v, col) in enumerate(tiles):
-        tx, ty = 448 + (i % 2) * 190, 58 + (i // 2) * 62
-        body += (f'<g class="a" {delay(.1 + i * .07)}><rect x="{tx}" y="{ty}" width="176" height="52" rx="10" '
-                 f'fill="{PANEL}" stroke="{LINE}"/>' + text(tx + 14, ty + 21, k, 11.5, MUTED, 600)
-                 + text(tx + 14, ty + 42, v, 19, col, 800) + "</g>")
-    body += f'<line x1="424" y1="56" x2="424" y2="{h - 26}" stroke="{LINE}"/>'
-    return frame(w, h, body, "GitHub overview")
+    gx, gy, gr = 718, 120, 64
+    body += f'<path d="{arc(gx, gy, gr, 180, 360)}" fill="none" stroke="{TRACK}" stroke-width="12" stroke-linecap="round"/>'
+    if merge > 0:
+        body += (f'<path d="{arc(gx, gy, gr, 180, 180 + 180 * min(merge, .999))}" fill="none" stroke="{ACCENT}" '
+                 f'stroke-width="12" stroke-linecap="round"/>')
+    body += text(gx, gy - 14, f"{round(merge * 100)}%", 24, INK, 600, "middle")
+    body += text(gx, gy + 6, "PRs merged", 12, MUTED, 400, "middle")
+
+    tiles = [("Commits", num(x["commit_total"]), f"in {x['repos_committed']} repos"),
+             ("Pull requests", num(d["pr_total"]), f"{x['merged']} merged"),
+             ("Active days", num(x["active"]), f"of the last {x['span']}"),
+             ("Top streak", f"{x['longest']} days", "longest run"),
+             ("Current streak", f"{x['current']} days", "and counting" if x["current"] else "starts today"),
+             ("Best day", num(x["best_day"][1]), fmt_day(x["best_day"][0]))]
+    tx0, ty, gap = 28, 168, 10
+    tw_ = (W - 56 - gap * 5) / 6
+    for i, (k, v, sub) in enumerate(tiles):
+        tx = tx0 + i * (tw_ + gap)
+        body += rrect(tx, ty, tw_, 116, 14, TILE)
+        body += (text(tx + 16, ty + 30, k, 12, MUTED) + text(tx + 16, ty + 70, v, 22, INK, 600)
+                 + text(tx + 16, ty + 94, sub, 12, FAINT))
+    return frame(W, h, body, "GitHub overview")
 
 
-def iso_calendar(d: dict, x: dict) -> str:
-    w, h = 840, 380
+def heat_levels(days: list[tuple[str, int]]):
+    nz = sorted(c for _, c in days if c)
+    if not nz:
+        return lambda c: 0
+    q = [nz[min(len(nz) - 1, int(len(nz) * f))] for f in (.25, .5, .75)]
+    return lambda c: 0 if c == 0 else 1 if c <= q[0] else 2 if c <= q[1] else 3 if c <= q[2] else 4
+
+
+RAMP = [TRACK, mix(ACCENT, CARD, .3), mix(ACCENT, CARD, .52), mix(ACCENT, CARD, .76), ACCENT]
+
+
+def heatmap(d: dict, x: dict) -> str:
+    h = 236
     days = d["days"]
-    peak = max([c for _, c in days] + [1])
-    ramp = ["#1f2438", "#1e3a8a", "#2563eb", "#38bdf8", "#a5f3fc"]
+    lvl = heat_levels(days)
+    first = dt.date.fromisoformat(days[0][0])
+    first -= dt.timedelta(days=(first.weekday() + 1) % 7)
+    gx, gy, pitch, cell = 62, 76, 14.0, 11
+    body = text(28, 42, "Activity", 14, MUTED)
+    body += text(W - 28, 42, f"{num(x['total'])} contributions on {x['active']} days", 12.5, FAINT, 400, "end")
+    last_month = None
+    for iso, c in days:
+        day = dt.date.fromisoformat(iso)
+        col, row = (day - first).days // 7, (day.weekday() + 1) % 7
+        cx = gx + col * pitch
+        body += rrect(cx, gy + row * pitch, cell, cell, 3, RAMP[lvl(c)])
+        if row == 0 and day.month != last_month and day.day <= 7 and col < 52:
+            body += text(cx, gy - 10, day.strftime("%b"), 11.5, FAINT)
+            last_month = day.month
+    for row, lab in ((1, "Mon"), (3, "Wed"), (5, "Fri")):
+        body += text(28, gy + row * pitch + 9.5, lab, 11.5, FAINT)
+    ly = gy + 7 * pitch + 30
+    body += text(28, ly, f"Top streak {x['longest']} days  ·  Current streak {x['current']} days", 12.5, FAINT)
+    lx = W - 28 - 5 * 15 - 34
+    body += text(lx - 8, ly, "Less", 11.5, FAINT, 400, "end")
+    for i, col in enumerate(RAMP):
+        body += rrect(lx + i * 15, ly - 10, 11, 11, 3, col)
+    body += text(lx + 5 * 15 + 4, ly, "More", 11.5, FAINT)
+    return frame(W, h, body, "Contribution heatmap")
 
-    def level(c):
-        if c == 0:
-            return 0
-        f = c / peak
-        return 1 if f < .1 else 2 if f < .3 else 3 if f < .6 else 4
 
-    def shade(hexc, k):
-        r, g, b = (int(hexc[i:i + 2], 16) for i in (1, 3, 5))
-        return f"#{int(r * k):02x}{int(g * k):02x}{int(b * k):02x}"
-
-    s, cos, sin = 8.4, math.cos(math.pi / 6), math.sin(math.pi / 6)
-    ox, oy = 40, 96
-    cells = []
-    for i, (_, c) in enumerate(days):
-        col, row = i // 7, i % 7
-        cells.append((col + row, col, row, c))
-    body = eyebrow(32, 38, "Contribution calendar · 3D")
-    groups = defaultdict(str)
-    for _, col, row, c in sorted(cells):
-        # weeks run down-right, weekdays run down-left
-        bx = ox + col * s * cos - row * s * cos + 7 * s * cos
-        by = oy + col * s * sin + row * s * sin
-        hgt = 2 + (math.sqrt(c / peak) * 58 if c else 0)
-        top = ramp[level(c)]
-        pts_top = [(bx, by - hgt), (bx + s * cos, by - hgt + s * sin), (bx, by - hgt + 2 * s * sin), (bx - s * cos, by - hgt + s * sin)]
-        left = [(bx - s * cos, by - hgt + s * sin), (bx, by - hgt + 2 * s * sin), (bx, by + 2 * s * sin), (bx - s * cos, by + s * sin)]
-        right = [(bx + s * cos, by - hgt + s * sin), (bx, by - hgt + 2 * s * sin), (bx, by + 2 * s * sin), (bx + s * cos, by + s * sin)]
-        poly = lambda p, f: f'<polygon points="{" ".join(f"{a:.0f},{b:.0f}" for a, b in p)}" fill="{f}"/>'
-        groups[col] += poly(left, shade(top, .55)) + poly(right, shade(top, .75)) + poly(pts_top, top)
-    for col in sorted(groups):
-        body += f'<g class="a" {delay(.1 + col * .018)}>{groups[col]}</g>'
-    stats = [("Current streak", f"{x['current']} days"), ("Longest streak", f"{x['longest']} days"),
-             ("Best day", f"{x['best_day'][1]} on {dt.date.fromisoformat(x['best_day'][0]).strftime('%b %-d')}"),
-             ("Average per active day", f"{x['total'] / max(1, x['active']):.1f}")]
-    for i, (k, v) in enumerate(stats):
-        y = 92 + i * 56
-        body += (f'<g class="a" {delay(.6 + i * .08)}>' + text(620, y, k, 12, MUTED, 600)
-                 + text(620, y + 24, v, 20, INK, 800) + "</g>")
-    lx = 620
-    body += text(lx, 336, "less", 10.5, FAINT, 500, font=MONO)
-    for i, c in enumerate(ramp):
-        body += f'<rect x="{lx + 36 + i * 16}" y="326" width="12" height="12" rx="2" fill="{c}"/>'
-    body += text(lx + 36 + 5 * 16 + 6, 336, "more", 10.5, FAINT, 500, font=MONO)
-    return frame(w, h, body, "3D contribution calendar")
+def activity(d: dict, x: dict) -> str:
+    h = 262
+    weeks = x["weeks"][-53:]
+    n = len(weeks)
+    left, right, top, ph = 28, 28, 76, 110
+    pitch = (W - left - right) / n
+    bw = min(9.0, pitch * .62)
+    peak = max([wk["total"] for wk in weeks] + [1])
+    pr_peak = max([len(wk["prs"]) for wk in weeks] + [1])
+    avg = sum(wk["total"] for wk in weeks) / max(1, n)
+    bi = max(range(n), key=lambda i: weeks[i]["total"])
+    body = text(28, 42, "Weekly contributions", 14, MUTED)
+    body += (rrect(W - 260, 32, 10, 10, 3, ACCENT) + text(W - 244, 41, "Contributions", 12, FAINT)
+             + rrect(W - 140, 32, 10, 10, 3, "#737373") + text(W - 124, 41, "Pull requests", 12, FAINT))
+    body += text(28, 62, f"{avg:.0f} a week on average, peak {num(weeks[bi]['total'])} in the week of "
+                         f"{fmt_day(weeks[bi]['start'])}", 12.5, FAINT)
+    pr_top = top + ph + 12
+    last = None
+    for i, wk in enumerate(weeks):
+        cx = left + i * pitch + (pitch - bw) / 2
+        body += rrect(cx, top, bw, ph, bw / 2, TRACK)
+        if wk["total"]:
+            vh = max(bw, ph * wk["total"] / peak)
+            body += rrect(cx, top + ph - vh, bw, vh, bw / 2, ACCENT)
+        npr = len(wk["prs"])
+        body += rrect(cx, pr_top, bw, 24, bw / 2, TRACK)
+        if npr:
+            vh = max(bw, 24 * npr / pr_peak)
+            body += rrect(cx, pr_top + 24 - vh, bw, vh, bw / 2, "#737373")
+        m = wk["start"][5:7]
+        if m != last and 0 < i < n - 2:
+            body += text(cx + bw / 2, h - 22, dt.date.fromisoformat(wk["start"]).strftime("%b"), 11.5, FAINT,
+                         400, "middle")
+        last = m
+    return frame(W, h, body, "Weekly contributions and pull requests")
 
 
 def languages(d: dict) -> str:
-    w, h = 840, 290
+    h = 276
     items = list(d["languages"].items())
     total = sum(v for _, v in items) or 1
     top = items[:7]
     rest = sum(v for _, v in items[7:])
     if rest:
         top.append(("Other", rest))
-    cx, cy, r = 150, 152, 80
-    body = eyebrow(32, 38, "Languages · by code size")
-    start = 0.0
+    cx, cy, r, sw = 136, 146, 70, 18
+    body = text(28, 42, "Languages by code size", 14, MUTED)
+    body += f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{TRACK}" stroke-width="{sw}"/>'
+    start, gapdeg = -90.0, 2.2 if len(top) > 1 else 0
     for i, (name, v) in enumerate(top):
-        frac = v / total
-        gapf = 0.006 if len(top) > 1 else 0
-        seg = max(0.001, frac - gapf)
-        body += (f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{LANG_COLORS.get(name, "#64748b")}" '
-                 f'stroke-width="26" pathLength="1" stroke-dasharray="{seg:.4f} 1" stroke-dashoffset="{-start:.4f}" '
-                 f'transform="rotate(-90 {cx} {cy})" class="f" {delay(.1 + i * .12)}/>')
-        start += frac
-    lead = top[0]
-    body += text(cx, cy - 4, f"{lead[1] / total * 100:.0f}%", 30, INK, 800, "middle")
-    body += text(cx, cy + 20, lead[0], 13, MUTED, 600, "middle")
+        span = 360 * v / total
+        if span - gapdeg > .4:
+            body += (f'<path d="{arc(cx, cy, r, start + gapdeg / 2, start + span - gapdeg / 2)}" fill="none" '
+                     f'stroke="{PALETTE[i]}" stroke-width="{sw}"/>')
+        start += span
+    body += text(cx, cy + 4, f"{top[0][1] / total * 100:.0f}%", 28, INK, 600, "middle")
+    body += text(cx, cy + 26, top[0][0], 13, MUTED, 400, "middle")
+    lead = top[0][1] / total
     for i, (name, v) in enumerate(top):
-        col, rowi = i // 4, i % 4
-        lx, ly = 300 + col * 270, 84 + rowi * 44
+        col, row = i // 4, i % 4
+        lx, ly = 278 + col * 276, 84 + row * 42
         frac = v / total
-        color = LANG_COLORS.get(name, "#64748b")
-        body += (f'<g class="a" {delay(.2 + i * .07)}>'
-                 f'<rect x="{lx}" y="{ly - 11}" width="12" height="12" rx="3" fill="{color}"/>'
-                 + text(lx + 22, ly, name, 14.5, INK, 700)
-                 + text(lx + 238, ly, f"{frac * 100:.1f}%", 13.5, INK, 700, "end", MONO)
-                 + f'<rect x="{lx + 22}" y="{ly + 9}" width="216" height="4" rx="2" fill="{LINE}"/>'
-                 + f'<rect x="{lx + 22}" y="{ly + 9}" width="{max(3, 216 * frac / (top[0][1] / total)):.1f}" height="4" rx="2" fill="{color}"/>'
-                 + "</g>")
-    body += text(300, h - 30, f"{human_bytes(total)} of code across {len(d['repos']) - 1} repositories", 12, FAINT, 500)
-    return frame(w, h, body, "Languages")
-
-
-def activity(d: dict, x: dict) -> str:
-    w, h = 840, 320
-    weeks = x["weeks"][-53:]
-    left, right, top, bottom = 52, 34, 70, 74
-    pw, ph = w - left - right, h - top - bottom
-    peak = max([wk["total"] for wk in weeks] + [1])
-    step = 10 ** max(0, len(str(peak)) - 1)
-    nice = math.ceil(peak / step) * step
-    pts = [(left + pw * i / max(1, len(weeks) - 1), top + ph * (1 - wk["total"] / nice)) for i, wk in enumerate(weeks)]
-    dpath = f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"
-    for i in range(len(pts) - 1):
-        p0, p1, p2, p3 = pts[max(0, i - 1)], pts[i], pts[i + 1], pts[min(len(pts) - 1, i + 2)]
-        c1 = (p1[0] + (p2[0] - p0[0]) / 6, min(top + ph, p1[1] + (p2[1] - p0[1]) / 6))
-        c2 = (p2[0] - (p3[0] - p1[0]) / 6, min(top + ph, p2[1] - (p3[1] - p1[1]) / 6))
-        dpath += f" C{c1[0]:.1f},{c1[1]:.1f} {c2[0]:.1f},{c2[1]:.1f} {p2[0]:.1f},{p2[1]:.1f}"
-    area = dpath + f" L{pts[-1][0]:.1f},{top + ph} L{pts[0][0]:.1f},{top + ph} Z"
-    body = eyebrow(32, 38, "Weekly activity")
-    body += text(w - 32, 38, "● contributions   ◆ pull requests", 11.5, MUTED, 600, "end", MONO)
-    body += (f'<defs><linearGradient id="ga" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{SKY}" stop-opacity=".35"/>'
-             f'<stop offset="1" stop-color="{SKY}" stop-opacity="0"/></linearGradient></defs>')
-    for k in range(5):
-        y = top + ph * k / 4
-        body += f'<line x1="{left}" y1="{y:.1f}" x2="{w - right}" y2="{y:.1f}" stroke="{LINE}" stroke-dasharray="2 6"/>'
-        body += text(left - 12, y + 4, short(int(nice * (1 - k / 4))), 11, MUTED, 500, "end", MONO)
-    body += f'<path d="{area}" fill="url(#ga)" class="f" {delay(.9)}/>'
-    body += f'<path d="{dpath}" fill="none" stroke="{SKY}" stroke-width="2.6" stroke-linejoin="round" pathLength="1" class="d"/>'
-    body += text(left - 12, top + ph + 26, "PRs", 10.5, VIOLET, 700, "end", MONO)
-    body += f'<line x1="{left}" y1="{top + ph + 22}" x2="{w - right}" y2="{top + ph + 22}" stroke="{LINE}"/>'
-    pr_peak = max([len(wk["prs"]) for wk in weeks] + [1])
-    for i, wk in enumerate(weeks):
-        n = len(wk["prs"])
-        if n:
-            r = 3 + 5 * math.sqrt(n / pr_peak)
-            px, py = pts[i][0], top + ph + 36
-            body += (f'<rect x="{px - r:.1f}" y="{py - r - 14:.1f}" width="{2 * r:.1f}" height="{2 * r:.1f}" '
-                     f'transform="rotate(45 {px:.1f} {py - 14:.1f})" fill="{VIOLET}" opacity=".9" class="f" {delay(1.4 + i * .01)}/>')
-    bi = max(range(len(weeks)), key=lambda i: weeks[i]["total"])
-    edge = pts[bi][0] > w - 160
-    body += f'<circle cx="{pts[bi][0]:.1f}" cy="{pts[bi][1]:.1f}" r="5" fill="{BG}" stroke="{INK}" stroke-width="2.4" class="f" {delay(1.8)}/>'
-    top_repo = next(iter(weeks[bi]["commits"]), "")
-    note = f"peak {weeks[bi]['total']} · mostly {top_repo}" if top_repo else f"peak {weeks[bi]['total']}"
-    body += f'<g class="f" {delay(1.9)}>' + text(pts[bi][0] + (-12 if edge else 12), pts[bi][1] + 4, note, 12, INK, 700, "end" if edge else "start") + "</g>"
-    last = None
-    for i, wk in enumerate(weeks):
-        m = wk["start"][5:7]
-        if m != last and 1 < i < len(weeks) - 2:
-            body += text(pts[i][0], h - 12, dt.date.fromisoformat(wk["start"]).strftime("%b").upper(), 10.5, MUTED, 600, "middle", MONO, 1)
-        last = m
-    return frame(w, h, body, "Weekly activity")
-
-
-def now_terminal() -> str:
-    w, h = 840, 230
-    lines = [("$ ", "cat now.txt", INK),
-             ("building ", "Tern, an AI research and study desktop app (Rust)", INK),
-             ("shipping ", "Selvard, privacy-first Android security", INK),
-             ("learning ", "AI engineering: RAG, agents, evals", INK),
-             ("open to   ", "internships, freelance websites and apps", INK)]
-    body = (f'<rect x="1" y="1" width="{w - 2}" height="36" rx="15" fill="{PANEL}"/>'
-            f'<rect x="1" y="22" width="{w - 2}" height="16" fill="{PANEL}"/>'
-            + "".join(f'<circle cx="{24 + i * 18}" cy="19" r="5.5" fill="{c}"/>' for i, c in enumerate(["#ff5f57", "#febc2e", "#28c840"]))
-            + text(w / 2, 24, "khubaib@dev: ~", 12, MUTED, 600, "middle", MONO))
-    for i, (k, v, _) in enumerate(lines):
-        y = 76 + i * 34
-        col = SKY if i == 0 else VIOLET
-        n = len(k) + len(v)
-        body += (f'<clipPath id="l{i}"><rect x="30" y="{y - 20}" width="{n * 8.6 + 20:.0f}" height="28" '
-                 f'style="transform-origin:30px 0;animation:grow {0.35 + n * .012:.2f}s steps({n}) {0.3 + i * .55:.2f}s both"/></clipPath>'
-                 f'<g clip-path="url(#l{i})"><text x="32" y="{y}" font-family="{MONO}" font-size="14.5" font-weight="600">'
-                 f'<tspan fill="{col}">{esc(k)}</tspan><tspan fill="{INK if i else MUTED}">{esc(v)}</tspan></text></g>')
-    body += f'<rect x="32" y="{76 + len(lines) * 34 - 16}" width="9" height="19" fill="{SKY}" class="f" {delay(.3 + len(lines) * .55)}/>'
-    return frame(w, h, body, "Now")
+        body += rrect(lx, ly - 10, 10, 10, 3, PALETTE[i]) + text(lx + 18, ly, name, 14, INK, 500)
+        body += text(lx + 248, ly, f"{frac * 100:.1f}%", 13, MUTED, 400, "end")
+        body += rrect(lx + 18, ly + 9, 230, 6, 3, TRACK)
+        body += rrect(lx + 18, ly + 9, max(6, 230 * frac / lead), 6, 3, PALETTE[i])
+    repos = len([r for r in d["repos"] if r["name"].lower() != USER.lower()])
+    body += text(278, h - 22, f"{human_bytes(total)} of code across {repos} repositories", 12.5, FAINT)
+    return frame(W, h, body, "Languages by code size")
 
 
 def main() -> None:
     CARDS.mkdir(parents=True, exist_ok=True)
     DOCS.mkdir(parents=True, exist_ok=True)
+    prev = previous()
     cache = os.environ.get("PROFILE_CACHE")
-    d = json.loads(Path(cache).read_text()) if cache and Path(cache).exists() else gather()
-    if cache and not Path(cache).exists():
-        Path(cache).write_text(json.dumps(d))
+    if cache and Path(cache).exists():
+        d = json.loads(Path(cache).read_text())
+    else:
+        try:
+            d = gather(prev)
+        except Exception as e:  # noqa: BLE001
+            if not prev or not prev["days"]:
+                raise
+            warn(f"could not refresh GitHub data ({e}); rebuilding cards from the last good data "
+                 f"({prev['generated'][:10]})")
+            d = prev
+        if cache:
+            Path(cache).write_text(json.dumps(d))
     x = derive(d)
-    out = {"header.svg": header(), "toolkit.svg": toolkit(), "overview.svg": overview(d, x),
-           "calendar.svg": iso_calendar(d, x), "languages.svg": languages(d),
-           "activity.svg": activity(d, x), "now.svg": now_terminal()}
+    out = {"header.svg": header(), "toolkit.svg": toolkit(), "now.svg": now(),
+           "overview.svg": overview(d, x), "calendar.svg": heatmap(d, x),
+           "activity.svg": activity(d, x), "languages.svg": languages(d)}
     out.update({f"social-{n}.svg": social(n) for n in SOCIAL})
-    out.update({f"project-{p[4]}.svg": project(i) for i, p in enumerate(PROJECTS)})
+    out.update({f"project-{p[3]}.svg": project(i) for i, p in enumerate(PROJECTS)})
     for name, body in out.items():
         (CARDS / name).write_text(body, encoding="utf-8")
-    for old in ("stats.svg",):
-        (CARDS / old).unlink(missing_ok=True)
     dash = {"user": d["user"], "generated": d["generated"], "derived": {k: v for k, v in x.items() if k != "weeks"},
             "weeks": x["weeks"], "days": d["days"], "languages": d["languages"], "pr_total": d["pr_total"],
             "issues": d["issues"], "reviewed": d["reviewed"], "repos": d["repos"]}
